@@ -441,7 +441,7 @@ public final class MainActivity extends Activity {
         discoverLan.setOnClickListener(v -> discoverLanScanners());
         addButton(scanCard, discoverLan);
         feederCheck = new CheckBox(this);
-        feederCheck.setText("자동 급지(ADF)로 여러 장 스캔");
+        feederCheck.setText("자동 급지(ADF)로 여러 장 스캔 · USB 고속 모드");
         feederCheck.setTextSize(14);
         feederCheck.setTextColor(INK);
         feederCheck.setMinHeight(dp(48));
@@ -1012,7 +1012,7 @@ public final class MainActivity extends Activity {
 
     private void updateReport(List<UsbDevice> devices) {
         StringBuilder report = new StringBuilder(4096);
-        report.append("Galaxy Universal I/O v0.13.0 진단 보고서\n");
+        report.append("Galaxy Universal I/O v0.13.1 진단 보고서\n");
         report.append("생성 시각: ").append(timestamp()).append('\n');
         report.append("단말: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         report.append("Android API: ").append(Build.VERSION.SDK_INT).append('\n');
@@ -1669,12 +1669,13 @@ public final class MainActivity extends Activity {
             writer.execute(() -> {
                 scanWorker = Thread.currentThread();
                 String outcome;
+                long startMs = android.os.SystemClock.elapsedRealtime();
                 try {
                     if (scanCancellationRequested) throw new IOException("스캔 취소됨");
                     try (EsclScanClient.Transport transport = openScannerTransport(usb, host, path, vid, pid)) {
                         activeScanTransport = transport;
                         if (scanCancellationRequested) throw new IOException("스캔 취소됨");
-                        List<byte[]> pages = EsclScanClient.scan(transport, feeder, count ->
+                        List<byte[]> pages = EsclScanClient.scan(transport, feeder, usb && feeder, count ->
                             runOnUiThread(() -> { if (!isDestroyed() && !scanCancellationRequested)
                                 statusView.setText("eSCL 문서 스캔: " + count + "페이지 수신"); }));
                         if (scanCancellationRequested || Thread.currentThread().isInterrupted())
@@ -1683,7 +1684,7 @@ public final class MainActivity extends Activity {
                                 sink -> ScannedPdfWriter.write(pages, sink),
                                 () -> getContentResolver().openOutputStream(destination, "wt"));
                         outcome = "eSCL PDF 저장 완료: " + pages.size() + "페이지 / "
-                                + bytes + " bytes (실물 호환성 별도 확인)";
+                                + bytes + " bytes / " + (android.os.SystemClock.elapsedRealtime() - startMs) / 1000.0 + "초";
                     }
                 } catch (Exception e) {
                     outcome = scanCancellationRequested || Thread.currentThread().isInterrupted()
@@ -1721,7 +1722,7 @@ public final class MainActivity extends Activity {
         if (device == null || device.getVendorId() != vid || device.getProductId() != pid
                 || !usbManager.hasPermission(device) || !UsbEsclHttpTransport.supports(device))
             throw new IOException("USB scanner disconnected or permission revoked");
-        return UsbEsclHttpTransport.open(usbManager, device);
+        return UsbEsclHttpTransport.openScanner(usbManager, device);
     }
 
     private void choosePdfForSystemPrint() {

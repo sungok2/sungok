@@ -116,22 +116,22 @@ jobs:
           set -euo pipefail
           source_file=release-package/app-debug.apk
           test -s "$source_file"
-          grep -F "versionName '0.13.0'" app/build.gradle
-          grep -F "versionCode 19" app/build.gradle
-          mv "$source_file" release-package/GalaxyUniversalIO-v0.13.0-QA-debug.apk
-          (cd release-package && sha256sum GalaxyUniversalIO-v0.13.0-QA-debug.apk > SHA256SUMS.txt)
+          grep -F "versionName '0.13.1'" app/build.gradle
+          grep -F "versionCode 20" app/build.gradle
+          mv "$source_file" release-package/GalaxyUniversalIO-v0.13.1-QA-debug.apk
+          (cd release-package && sha256sum GalaxyUniversalIO-v0.13.1-QA-debug.apk > SHA256SUMS.txt)
           python3 - <<'PY'
           from zipfile import ZipFile, ZIP_DEFLATED
-          path = 'release-package/GalaxyUniversalIO-v0.13.0-QA-install.zip'
+          path = 'release-package/GalaxyUniversalIO-v0.13.1-QA-install.zip'
           with ZipFile(path, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
-              archive.write('release-package/GalaxyUniversalIO-v0.13.0-QA-debug.apk',
-                            'GalaxyUniversalIO-v0.13.0-QA-debug.apk')
+              archive.write('release-package/GalaxyUniversalIO-v0.13.1-QA-debug.apk',
+                            'GalaxyUniversalIO-v0.13.1-QA-debug.apk')
               archive.write('release-package/SHA256SUMS.txt', 'SHA256SUMS.txt')
               archive.write('docs/GITHUB_DOWNLOAD.md', '설치안내.md')
           with ZipFile(path) as archive:
               assert archive.testzip() is None
           PY
-          (cd release-package && sha256sum GalaxyUniversalIO-v0.13.0-QA-install.zip >> SHA256SUMS.txt)
+          (cd release-package && sha256sum GalaxyUniversalIO-v0.13.1-QA-install.zip >> SHA256SUMS.txt)
           cat release-package/SHA256SUMS.txt
       - name: Publish public GitHub QA prerelease and direct APK asset
         shell: bash
@@ -139,10 +139,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="galaxy-universal-io-v0.13.0-qa-${GITHUB_SHA:0:8}"
-          apk="release-package/GalaxyUniversalIO-v0.13.0-QA-debug.apk"
+          tag="galaxy-universal-io-v0.13.1-qa-${GITHUB_SHA:0:8}"
+          apk="release-package/GalaxyUniversalIO-v0.13.1-QA-debug.apk"
           checksum="release-package/SHA256SUMS.txt"
-          zip="release-package/GalaxyUniversalIO-v0.13.0-QA-install.zip"
+          zip="release-package/GalaxyUniversalIO-v0.13.1-QA-install.zip"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Retried CI for this exact commit. Never mutate an existing release silently.
             echo "QA release already exists for this commit: $tag"
@@ -151,16 +151,16 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --prerelease \
-              --title "Galaxy Universal I/O 0.13.0 — QA test APK" \
+              --title "Galaxy Universal I/O 0.13.1 — QA test APK" \
               --notes-file docs/GITHUB_DOWNLOAD.md
           fi
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets \
             --jq '{url: .url, assets: [.assets[].name]}'
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern "GalaxyUniversalIO-v0.13.0-QA-debug.apk" \
+            --pattern "GalaxyUniversalIO-v0.13.1-QA-debug.apk" \
             --dir "$RUNNER_TEMP/verify" --clobber
-          cmp "$apk" "$RUNNER_TEMP/verify/GalaxyUniversalIO-v0.13.0-QA-debug.apk"
+          cmp "$apk" "$RUNNER_TEMP/verify/GalaxyUniversalIO-v0.13.1-QA-debug.apk"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern "GalaxyUniversalIO-v0.13.0-QA-install.zip" \
+            --pattern "GalaxyUniversalIO-v0.13.1-QA-install.zip" \
             --dir "$RUNNER_TEMP/verify" --clobber
-          cmp "$zip" "$RUNNER_TEMP/verify/GalaxyUniversalIO-v0.13.0-QA-install.zip"
+          cmp "$zip" "$RUNNER_TEMP/verify/GalaxyUniversalIO-v0.13.1-QA-install.zip"

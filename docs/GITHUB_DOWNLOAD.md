@@ -1,12 +1,12 @@
-# Galaxy Universal I/O v0.13.0 — Android QA 다운로드
+# Galaxy Universal I/O v0.13.1 — Android QA 다운로드
 
 > **시험용 APK(디버그 서명). 정식 판매·배포판이 아닙니다.**
 > Android 8.0 이상. GitHub Actions에서 Android 13 에뮬레이터 스모크 테스트를 통과한 커밋에서만 이 사전 공개 다운로드를 생성합니다.
 
 ## 갤럭시에서 받기
 
-1. GitHub의 **Releases** 페이지에서 `Galaxy Universal I/O 0.13.0 — QA` 시험 릴리스를 선택합니다.
-2. **Assets** 아래 `GalaxyUniversalIO-v0.13.0-QA-debug.apk`를 누릅니다. **Source code (zip)**은 APK가 아닙니다.
+1. GitHub의 **Releases** 페이지에서 `Galaxy Universal I/O 0.13.1 — QA` 시험 릴리스를 선택합니다.
+2. **Assets** 아래 `GalaxyUniversalIO-v0.13.1-QA-debug.apk`를 누릅니다. **Source code (zip)**은 APK가 아닙니다.
 3. 브라우저가 APK 다운로드 경고를 표시하면 출처가 `github.com/sungok2/sungok`인지 확인합니다. 출처가 다른 파일은 설치하지 않습니다.
 4. 삼성 **내 파일 → 다운로드**에서 APK를 선택하여 설치합니다. Android가 요청하는 경우 해당 앱에 한해 ‘이 출처의 앱 설치 허용’을 승인하고, 설치 후 다시 해제할 수 있습니다.
 5. 설치가 실패하면 파일 크기/해시와 저장 공간, 기존 앱 서명을 확인합니다. 서명이 다른 기존 APK와 같은 앱 ID를 가진 경우에는 덮어쓰기가 불가능합니다.

@@ -49,6 +49,10 @@ public final class EsclProtocol {
     }
 
     public static Capabilities parseCapabilities(byte[] xml) throws IOException {
+        return parseCapabilities(xml, false);
+    }
+
+    public static Capabilities parseCapabilities(byte[] xml, boolean fastFeeder) throws IOException {
         if (xml == null || xml.length == 0 || xml.length > MAX_XML_BYTES)
             throw new IOException("eSCL capability XML size invalid");
         String text = new String(xml, StandardCharsets.UTF_8).toUpperCase(Locale.US);
@@ -76,9 +80,9 @@ public final class EsclProtocol {
             if (doc.getDocumentElement() == null ||
                     !"ScannerCapabilities".equals(doc.getDocumentElement().getLocalName()))
                 throw new IOException("Not an eSCL ScannerCapabilities document");
-            Source platen = source(doc, "PlatenInputCaps");
-            Source feeder = source(doc, "AdfSimplexInputCaps");
-            if (feeder == null) feeder = source(doc, "AdfInputCaps");
+            Source platen = source(doc, "PlatenInputCaps", 300);
+            Source feeder = source(doc, "AdfSimplexInputCaps", fastFeeder ? 200 : 300);
+            if (feeder == null) feeder = source(doc, "AdfInputCaps", fastFeeder ? 200 : 300);
             // Do not infer ADF support from Platen capabilities or from an empty ADF tag.
             if (platen == null && feeder == null)
                 throw new IOException("No compatible platen or simplex ADF profile");
@@ -87,7 +91,7 @@ public final class EsclProtocol {
         catch (Exception e) { throw new IOException("Invalid or insecure eSCL capabilities XML", e); }
     }
 
-    private static Source source(Document doc, String name) {
+    private static Source source(Document doc, String name, int targetDpi) {
         NodeList nodes = doc.getElementsByTagNameNS("*", name);
         for (int i = 0; i < nodes.getLength(); i++) {
             Element src = (Element) nodes.item(i);
@@ -96,11 +100,11 @@ public final class EsclProtocol {
             if (width < 1000 || height < 1000) continue;
             NodeList profiles = src.getElementsByTagNameNS("*", "SettingProfile");
             if (profiles.getLength() == 0) {
-                Source candidate = profile(src, width, height);
+                Source candidate = profile(src, width, height, targetDpi);
                 if (candidate != null) return candidate;
             } else {
                 for (int j = 0; j < profiles.getLength(); j++) {
-                    Source candidate = profile((Element) profiles.item(j), width, height);
+                    Source candidate = profile((Element) profiles.item(j), width, height, targetDpi);
                     if (candidate != null) return candidate;
                 }
             }
@@ -108,7 +112,7 @@ public final class EsclProtocol {
         return null;
     }
 
-    private static Source profile(Element scope, int width, int height) {
+    private static Source profile(Element scope, int width, int height, int targetDpi) {
         String format = value(scope, "DocumentFormat", "image/jpeg")
                 || value(scope, "DocumentFormatExt", "image/jpeg") ? "image/jpeg"
                 : value(scope, "DocumentFormat", "image/png")
@@ -128,8 +132,8 @@ public final class EsclProtocol {
                     int y = dimension((Element) pair, "YResolution", -1);
                     if (y != x) continue;
                 }
-                if (x <= 300 && x > dpi) dpi = x;
-                else if (x > 300 && x < nextHigher) nextHigher = x;
+                if (x <= targetDpi && x > dpi) dpi = x;
+                else if (x > targetDpi && x < nextHigher) nextHigher = x;
             } catch (NumberFormatException ignored) { }
         }
         if (dpi == 0 && nextHigher != Integer.MAX_VALUE) dpi = nextHigher;

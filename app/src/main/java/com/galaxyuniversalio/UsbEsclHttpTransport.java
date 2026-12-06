@@ -23,6 +23,8 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     private final UsbEndpoint in;
     private final UsbEndpoint out;
     private final byte[] input = new byte[8192];
+    private int transferTimeout = TIMEOUT_MS;
+    private EsclScanClient.Reply capabilitiesReply;
     private int begin = 0;
     private int end = 0;
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -58,8 +60,17 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     }
 
     public static UsbEsclHttpTransport open(UsbManager manager, UsbDevice device) throws IOException {
+        return open(manager, device, false);
+    }
+
+    public static UsbEsclHttpTransport openScanner(UsbManager manager, UsbDevice device) throws IOException {
+        return open(manager, device, true);
+    }
+
+    private static UsbEsclHttpTransport open(UsbManager manager, UsbDevice device, boolean probeScanner) throws IOException {
         if (manager == null || device == null || !manager.hasPermission(device))
             throw new IOException("USB scanner permission missing");
+        StringBuilder failures = new StringBuilder();
         for (int i = 0; i < device.getInterfaceCount(); i++) {
             UsbInterface iface = device.getInterface(i);
             if (iface.getInterfaceClass() != 7 || iface.getInterfaceSubclass() != 1
@@ -73,14 +84,27 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
                     throw new IOException("Cannot claim IPP-over-USB interface");
                 if (iface.getAlternateSetting() != 0 && !conn.setInterface(iface))
                     throw new IOException("Cannot select IPP-over-USB alternate interface");
-                return new UsbEsclHttpTransport(conn, iface, eps[0], eps[1]);
+                UsbEsclHttpTransport transport = new UsbEsclHttpTransport(conn, iface, eps[0], eps[1]);
+                if (probeScanner) {
+                    transport.transferTimeout = 5000;
+                    EsclScanClient.Reply reply = transport.exchange("GET", "/eSCL/ScannerCapabilities",
+                            null, null, EsclProtocol.MAX_XML_BYTES);
+                    if (reply.status != 200) throw new IOException("ScannerCapabilities HTTP " + reply.status);
+                    EsclProtocol.parseCapabilities(reply.body);
+                    if (transport.closed.get()) throw new IOException("USB session closed after capabilities");
+                    transport.capabilitiesReply = reply;
+                    transport.transferTimeout = TIMEOUT_MS;
+                }
+                return transport;
             } catch (IOException | RuntimeException e) {
                 try { conn.releaseInterface(iface); } catch (Exception ignored) { }
                 conn.close();
-                throw e;
+                if (Thread.currentThread().isInterrupted()) throw new IOException("USB scan cancelled", e);
+                failures.append(" [id=").append(iface.getId()).append(" alt=")
+                        .append(iface.getAlternateSetting()).append("] ").append(e.getMessage());
             }
         }
-        throw new IOException("No Class 7/SubClass 1/Protocol 4 Bulk IN/OUT interface");
+        throw new IOException("USB IPP interface unavailable" + failures);
     }
 
     @Override public String origin() { return "http://localhost"; }
@@ -89,6 +113,12 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
             String mediaType, byte[] body, int limit) throws IOException {
         if (closed.get()) throw new IOException("USB scanner is closed");
         UsbHttpRequestPolicy.validate(method, path, mediaType, body, limit);
+        if (capabilitiesReply != null) {
+            EsclScanClient.Reply cached = capabilitiesReply;
+            capabilitiesReply = null;
+            if ("GET".equals(method) && "/eSCL/ScannerCapabilities".equals(path)
+                    && cached.body.length <= limit) return cached;
+        }
         StringBuilder req = new StringBuilder();
         req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
                 .append("Host: localhost\r\n")
@@ -125,20 +155,23 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     private void send(byte[] bytes) throws IOException {
         int off = 0;
         while (off < bytes.length) {
-            int n = connection.bulkTransfer(out, bytes, off, Math.min(8192, bytes.length - off),
-                    TIMEOUT_MS);
+            int n = connection.bulkTransfer(out, bytes, off, Math.min(8192, bytes.length - off), transferTimeout);
             if (n <= 0) throw new IOException("USB Bulk OUT failed");
             off += n;
         }
     }
 
-    private int readByte() throws IOException {
+    private void fill() throws IOException {
         if (begin == end) {
-            int n = connection.bulkTransfer(in, input, 0, input.length, TIMEOUT_MS);
+            int n = connection.bulkTransfer(in, input, 0, input.length, transferTimeout);
             if (n <= 0) throw new IOException("USB Bulk IN failed or timed out");
             begin = 0;
             end = n;
         }
+    }
+
+    private int readByte() throws IOException {
+        fill();
         return input[begin++] & 255;
     }
 
@@ -158,9 +191,15 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
 
     private byte[] readExact(int size, int limit) throws IOException {
         if (size > limit) throw new IOException("USB scan exceeds response size limit");
-        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(size, 8192));
-        for (int i = 0; i < size; i++) out.write(readByte());
-        return out.toByteArray();
+        byte[] bytes = new byte[size];
+        for (int offset = 0; offset < size;) {
+            fill();
+            int count = Math.min(end - begin, size - offset);
+            System.arraycopy(input, begin, bytes, offset, count);
+            begin += count;
+            offset += count;
+        }
+        return bytes;
     }
 
     private String readLine() throws IOException {
@@ -196,7 +235,13 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
                 }
                 throw new IOException("Too many USB HTTP trailers");
             }
-            for (int j = 0; j < size; j++) result.write(readByte());
+            for (int remaining = (int) size; remaining > 0;) {
+                fill();
+                int count = Math.min(end - begin, remaining);
+                result.write(input, begin, count);
+                begin += count;
+                remaining -= count;
+            }
             if (readByte() != '\r' || readByte() != '\n')
                 throw new IOException("Invalid USB HTTP chunk delimiter");
         }

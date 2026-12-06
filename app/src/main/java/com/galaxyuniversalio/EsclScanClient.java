@@ -30,11 +30,15 @@ public final class EsclScanClient {
     /** Single platen page, or ADF up to 12 pages/32MiB, without saving partial PDFs. */
     public static List<byte[]> scan(Transport transport, boolean feeder, Progress progress)
             throws IOException {
+        return scan(transport, feeder, false, progress);
+    }
+    public static List<byte[]> scan(Transport transport, boolean feeder, boolean fast, Progress progress)
+            throws IOException {
         checkCancellation();
         Reply capabilities = transport.exchange("GET", "/eSCL/ScannerCapabilities", null, null,
                 EsclProtocol.MAX_XML_BYTES);
         if (capabilities.status != 200) throw new IOException("eSCL capabilities HTTP " + capabilities.status);
-        EsclProtocol.Capabilities caps = EsclProtocol.parseCapabilities(capabilities.body);
+        EsclProtocol.Capabilities caps = EsclProtocol.parseCapabilities(capabilities.body, fast && feeder);
         checkCancellation();
         byte[] xml = EsclProtocol.settings(caps, feeder);
         Reply started = transport.exchange("POST", "/eSCL/ScanJobs", "text/xml", xml, 64 * 1024);
