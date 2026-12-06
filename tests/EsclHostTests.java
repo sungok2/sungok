@@ -51,6 +51,12 @@ public final class EsclHostTests {
 
     static void protocol() throws Exception {
         EsclProtocol.Capabilities caps = EsclProtocol.parseCapabilities(utf(XML));
+        String modes = XML.replace("</scan:AdfSimplexInputCaps>",
+                "<scan:XResolution>200</scan:XResolution><scan:XResolution>300</scan:XResolution></scan:AdfSimplexInputCaps>");
+        check(EsclProtocol.parseCapabilities(utf(modes), true).source(true).dpi == 200,
+                "fast ADF requests device-advertised 200 dpi");
+        check(EsclProtocol.parseCapabilities(utf(modes), false).source(true).dpi == 300,
+                "standard ADF preserves resolution");
         check(caps.platen && caps.feeder, "platen/ADF parsed");
         check(caps.dpi == 300, "highest <= 600 supported");
         check(caps.height == 3508 && caps.width == 2480, "page region bounded");
@@ -333,6 +339,26 @@ public final class EsclHostTests {
             check(sent.contains("DELETE /eSCL/ScanJobs/job01 HTTP/1.1"),"USB transaction cleanup");
         }
         check(manager.connection.closed, "full USB session closed");
+        // Two alternate IPP interfaces matching the field device. First rejects capabilities.
+        UsbDeviceConnection first = new UsbDeviceConnection();
+        first.incoming = utf("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        UsbDeviceConnection second = new UsbDeviceConnection();
+        second.incoming = join(join(join(join(join(rsp1, capabilities),rsp2),rsp3),JPEG),rsp4);
+        UsbManager dual = new UsbManager() {
+            int opens;
+            @Override public UsbDeviceConnection openDevice(UsbDevice d) { return opens++ == 0 ? first : second; }
+        };
+        UsbEndpoint out = new UsbEndpoint(2, UsbConstants.USB_DIR_OUT);
+        UsbEndpoint in = new UsbEndpoint(2, UsbConstants.USB_DIR_IN);
+        UsbDevice dualDevice = new UsbDevice(new UsbInterface(0,1,7,1,4,out,in),
+                new UsbInterface(1,1,7,1,4,out,in));
+        try (UsbEsclHttpTransport t = UsbEsclHttpTransport.openScanner(dual, dualDevice)) {
+            check(EsclScanClient.scan(t,false,null).size() == 1, "scan on second USB interface");
+            check(!first.sent.toString("US-ASCII").contains("POST "), "first interface never starts a job");
+            String sent = second.sent.toString("US-ASCII");
+            check(sent.indexOf("GET /eSCL/ScannerCapabilities") == sent.lastIndexOf("GET /eSCL/ScannerCapabilities"),
+                    "reuse capabilities on selected interface");
+        }
         // ADF termination using 204 should also be valid over the USB HTTP stream.
         manager.connection = new UsbDeviceConnection();
         byte[] uc = utf(XML);

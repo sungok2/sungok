@@ -1669,7 +1669,7 @@ public final class MainActivity extends Activity {
             writer.execute(() -> {
                 scanWorker = Thread.currentThread();
                 String outcome;
-                long startMs = android.os.SystemClock.elapsedRealtime();
+                long startNanos = System.nanoTime();
                 try {
                     if (scanCancellationRequested) throw new IOException("스캔 취소됨");
                     try (EsclScanClient.Transport transport = openScannerTransport(usb, host, path, vid, pid)) {
@@ -1684,7 +1684,7 @@ public final class MainActivity extends Activity {
                                 sink -> ScannedPdfWriter.write(pages, sink),
                                 () -> getContentResolver().openOutputStream(destination, "wt"));
                         outcome = "eSCL PDF 저장 완료: " + pages.size() + "페이지 / "
-                                + bytes + " bytes / " + (android.os.SystemClock.elapsedRealtime() - startMs) / 1000.0 + "초";
+                                + bytes + " bytes / " + ((System.nanoTime() - startNanos) / 100_000_000L) / 10.0 + "초";
                     }
                 } catch (Exception e) {
                     outcome = scanCancellationRequested || Thread.currentThread().isInterrupted()
