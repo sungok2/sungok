@@ -18,6 +18,7 @@ public final class ScannedPdfWriter {
     public static void write(List<byte[]> imagePages, OutputStream output) throws IOException {
         if (imagePages == null || imagePages.isEmpty() || imagePages.size() > EsclProtocol.MAX_PAGES
                 || output == null) throw new IOException("Invalid PDF pages or output");
+        if (JpegPdf.writeIfSupported(imagePages, output)) return;
         PdfDocument pdf = new PdfDocument();
         try {
             int pageNo = 0;
