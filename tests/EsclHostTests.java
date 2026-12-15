@@ -393,8 +393,103 @@ public final class EsclHostTests {
         }
     }
 
+    static byte[] capsResponse(String xml, boolean close) throws Exception {
+        byte[] data = utf(xml);
+        return join(utf("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: " + data.length
+                + (close ? "\r\nConnection: close" : "") + "\r\n\r\n"), data);
+    }
+    static void wiredFeeder() throws Exception {
+        // Synthetic data: these are interface descriptors, not a capture of a successful scan.
+        UsbEndpoint out = new UsbEndpoint(2, UsbConstants.USB_DIR_OUT);
+        UsbEndpoint in = new UsbEndpoint(2, UsbConstants.USB_DIR_IN);
+        UsbDevice d = new UsbDevice(new UsbInterface(0,0,7,1,2,out,in), new UsbInterface(0,1,7,1,4,out,in),
+                new UsbInterface(1,0,255,255,255,out,in), new UsbInterface(1,1,7,1,4,out,in),
+                new UsbInterface(2,0,255,255,255,out,in));
+        d.vendor = 0x04f9;
+        String xml = XML.replace("</scan:AdfSimplexInputCaps>",
+                "<scan:SupportedIntent>Document</scan:SupportedIntent>"
+                + "<scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>"
+                + "<scan:XResolution>200</scan:XResolution></scan:AdfSimplexInputCaps>");
+        String ticket = new String(EsclProtocol.settings(EsclProtocol.parseCapabilities(utf(xml),true),true),
+                StandardCharsets.UTF_8);
+        check(ticket.contains("<scan:Intent>Document") && ticket.contains("DocumentFormatExt>")
+                && ticket.contains("<scan:Duplex>false") && ticket.contains("XResolution>200"),"ADF negotiated ticket");
+        check(!new String(EsclProtocol.settings(EsclProtocol.parseCapabilities(utf(XML)),false),
+                StandardCharsets.UTF_8).contains("DocumentFormatExt"),"unadvertised extension omitted");
+        for (String unsafe : new String[]{"file:///eSCL/ScanJobs/a","//printer/eSCL/ScanJobs/a",
+                "http://foo@host/eSCL/ScanJobs/a","/eSCL/ScanJobs/../a","/eSCL/ScanJobs/abc%2Ffoo",
+                "/eSCL/ScanJobs/a?b=3","/eSCL/ScanJobs/a#b","/ipp/print"})
+            fails(() -> EsclProtocol.usbJobPath(unsafe),"USB job rejected " + unsafe);
+        check(EsclProtocol.usbJobPath("ScanJobs/ref/").equals("/eSCL/ScanJobs/ref"),"relative USB id");
+        List<Integer> selected = new ArrayList<>();
+        class Link extends UsbDeviceConnection {
+            boolean zero = true;
+            @Override public boolean claimInterface(UsbInterface i,boolean force) { claimCalls++; return force; }
+            @Override public boolean setInterface(UsbInterface i) {
+                check(i.getAlternateSetting() == 1 && i.getInterfaceProtocol() == 4,"only IPP alternates");
+                selected.add(i.getId()); return true;
+            }
+            @Override public int bulkTransfer(UsbEndpoint e,byte[] b,int off,int len,int timeout) {
+                if (zero && e.getDirection()==UsbConstants.USB_DIR_IN) { zero=false; return 0; }
+                return super.bulkTransfer(e,b,off,len,timeout);
+            }
+        }
+        Link[] links = {new Link(),new Link(),new Link(),new Link()};
+        links[0].incoming = capsResponse(XML.replace("AdfSimplexInputCaps","OtherCaps"),false);
+        links[1].incoming = capsResponse(xml,true);
+        links[2].incoming = utf("HTTP/1.1 201 Created\r\nLocation: http://private-printer.local:8080/eSCL/ScanJobs/secretID/\r\n"
+                + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        byte[] page = join(utf("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                + JPEG.length + "\r\n\r\n"),JPEG);
+        links[3].incoming = join(join(page,page),utf("HTTP/1.1 404 Done\r\nContent-Length: 3\r\n\r\nend"
+                + "HTTP/1.1 204 No Content\r\n\r\n"));
+        UsbManager manager = new UsbManager() {
+            int n;
+            @Override public UsbDeviceConnection openDevice(UsbDevice device) { return links[n++]; }
+        };
+        UsbEsclHttpTransport.Trace trace = new UsbEsclHttpTransport.Trace();
+        try (UsbEsclHttpTransport t = UsbEsclHttpTransport.openScanner(manager,d,true,trace)) {
+            check(t.paceFeeder(),"Brother ADF pacing");
+            check(EsclScanClient.scan(t,true,true,null).size()==2,"two JPEG pages on reopened USB connection");
+        }
+        check(selected.equals(Arrays.asList(0,1,1,1)),"reopen pinned to ADF interface");
+        String sent = "";
+        for (Link c : links) {
+            check(c.closed && c.released && c.claimCalls==2,"release after fallback claim");
+            sent += c.sent.toString("US-ASCII");
+        }
+        check(sent.split("POST ",-1).length == 2,"exactly one scan job");
+        check(sent.contains("GET /eSCL/ScanJobs/secretID/NextDocument") && !sent.contains("private-printer"),
+                "USB job uses path only");
+        String log = trace.report(0x04f9,0x0454,"ADF","OK");
+        check(log.contains("HTTP 201") && log.contains("zero-length") && !log.contains("secretID")
+                && !log.contains("private-printer") && !log.contains("<scan:"),"bounded diagnostics omit URI and XML");
+        manager = new UsbManager();
+        manager.connection = new UsbDeviceConnection();
+        byte[] state = capsResponse("<ScannerStatus><AdfState>ScannerAdfEmpty</AdfState></ScannerStatus>",false);
+        manager.connection.incoming = join(capsResponse(xml,false),state);
+        trace = new UsbEsclHttpTransport.Trace();
+        try (UsbEsclHttpTransport t = UsbEsclHttpTransport.openScanner(manager,d,null,trace)) {
+            check(t.preflight().feeder && trace.adfMessage().contains("원본"),"preflight reads status");
+        }
+        check(!manager.connection.sent.toString("US-ASCII").contains("POST"),"preflight never feeds paper");
+        manager.connection = new UsbDeviceConnection();
+        manager.connection.incoming = join(capsResponse(xml,false),join(utf("HTTP/1.1 409 Busy\r\nContent-Length: 0\r\n\r\n"),state));
+        trace = new UsbEsclHttpTransport.Trace();
+        try (UsbEsclHttpTransport t = UsbEsclHttpTransport.openScanner(manager,d,true,trace)) {
+            fails(()->EsclScanClient.scan(t,true,true,null),"reject empty feeder");
+        }
+        check(trace.lastStep().contains("409") && trace.lastStep().contains("원본"),"retain rejection code with status");
+        manager.connection = new UsbDeviceConnection();
+        manager.connection.incoming = capsResponse(xml,false);
+        try (UsbEsclHttpTransport t = UsbEsclHttpTransport.openScanner(manager,d,true,new UsbEsclHttpTransport.Trace())) {
+            fails(()->EsclScanClient.scan(t,true,true,null),"lost job response must fail");
+        }
+        check(manager.connection.sent.toString("US-ASCII").split("POST ",-1).length==2,"no replay on lost reply");
+    }
+
     public static void main(String[] args) throws Exception {
-        protocol(); scan(); network(); usb(); cancellationPolicy();
+        protocol(); scan(); network(); usb(); wiredFeeder(); cancellationPolicy();
         System.out.println("PASS: " + checks + " eSCL protocol and USB/LAN mock checks");
     }
 }

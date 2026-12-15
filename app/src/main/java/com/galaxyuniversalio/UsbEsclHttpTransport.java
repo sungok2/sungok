@@ -18,7 +18,50 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     private static final int TIMEOUT_MS = 90000;
-    private final UsbDeviceConnection connection;
+    private volatile UsbDeviceConnection connection;
+    private final Object lifecycle = new Object();
+    private final UsbManager manager;
+    private final UsbDevice device;
+    private final Trace trace;
+    private boolean reconnect;
+
+    /** Record only locally defined events, counters and HTTP codes. No raw
+     * response, URL, file name, device serial or exception message is included. */
+    public static final class Trace {
+        private final long start = System.nanoTime();
+        private final StringBuilder events = new StringBuilder();
+        private String phase = "USB 권한 및 장치 확인";
+        private String adf = "";
+        private int status;
+        private void event(String text) {
+            if (events.length() > 7500) events.delete(0, events.indexOf("\n", 1500) + 1);
+            events.append((System.nanoTime() - start) / 1_000_000L).append("ms ").append(text).append('\n');
+        }
+        private void step(String name) { phase = name; status = 0; event(name); }
+        public void writingPdf(int pages) { step("PDF 저장"); event("pages=" + pages); }
+        public String lastStep() {
+            return phase + (status == 0 ? "" : " · HTTP " + status)
+                    + (adf.isEmpty() ? "" : "\n" + adf);
+        }
+        public String report(int vid, int pid, String mode, String result) {
+            return String.format(Locale.US, "Galaxy Universal I/O 0.13.3 USB %04X:%04X %s\n",
+                    vid, pid, mode) + events + result + " · " + lastStep() + "\n";
+        }
+        private void adfStatus(byte[] body) {
+            String xml = new String(body, StandardCharsets.UTF_8);
+            String[] values = {"Empty", "Jam", "DoorOpen", "Loaded", "Processing"};
+            String[] labels = {"급지대에 원본이 감지되지 않습니다.", "급지대 용지 걸림을 확인하세요.",
+                    "급지대 덮개를 닫아 주세요.", "급지대에 원본이 있습니다.", "급지대가 작동 중입니다."};
+            for (int i = 0; i < values.length; i++) {
+                if (xml.contains(">ScannerAdf" + values[i] + "<")) {
+                    adf = labels[i];
+                    event("ADF=" + values[i]);
+                    return;
+                }
+            }
+        }
+        public String adfMessage() { return adf; }
+    }
     private final UsbInterface usbInterface;
     private final UsbEndpoint in;
     private final UsbEndpoint out;
@@ -29,13 +72,18 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     private int end = 0;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    private UsbEsclHttpTransport(UsbDeviceConnection conn, UsbInterface intf,
-            UsbEndpoint in, UsbEndpoint out) {
-        this.connection = conn;
+    private UsbEsclHttpTransport(UsbManager manager, UsbDevice device, UsbInterface intf,
+            UsbEndpoint in, UsbEndpoint out, Trace trace) {
+        this.manager = manager;
+        this.device = device;
         this.usbInterface = intf;
         this.in = in;
         this.out = out;
+        this.trace = trace;
     }
+
+    private void event(String name) { if (trace != null) trace.event(name); }
+    private void step(String name) { if (trace != null) trace.step(name); }
 
     public static boolean supports(UsbDevice device) {
         if (device == null) return false;
@@ -60,14 +108,17 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     }
 
     public static UsbEsclHttpTransport open(UsbManager manager, UsbDevice device) throws IOException {
-        return open(manager, device, false);
+        return openScanner(manager, device, null, null);
     }
 
     public static UsbEsclHttpTransport openScanner(UsbManager manager, UsbDevice device) throws IOException {
-        return open(manager, device, true);
+        return openScanner(manager, device, null, new Trace());
     }
 
-    private static UsbEsclHttpTransport open(UsbManager manager, UsbDevice device, boolean probeScanner) throws IOException {
+    /** feeder=null accepts either source for read-only preflight. A null trace
+     * is reserved for the generic IPP printing transport (no scanner probes). */
+    public static UsbEsclHttpTransport openScanner(UsbManager manager, UsbDevice device,
+            Boolean feeder, Trace trace) throws IOException {
         if (manager == null || device == null || !manager.hasPermission(device))
             throw new IOException("USB scanner permission missing");
         StringBuilder failures = new StringBuilder();
@@ -77,35 +128,93 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
                     || iface.getInterfaceProtocol() != 4) continue;
             UsbEndpoint[] eps = endpoints(iface);
             if (eps == null) continue;
-            UsbDeviceConnection conn = manager.openDevice(device);
-            if (conn == null) throw new IOException("Cannot open USB scanner");
+            UsbEsclHttpTransport t = new UsbEsclHttpTransport(manager, device, iface, eps[0], eps[1], trace);
             try {
-                if (!conn.claimInterface(iface, false))
-                    throw new IOException("Cannot claim IPP-over-USB interface");
-                if (iface.getAlternateSetting() != 0 && !conn.setInterface(iface))
-                    throw new IOException("Cannot select IPP-over-USB alternate interface");
-                UsbEsclHttpTransport transport = new UsbEsclHttpTransport(conn, iface, eps[0], eps[1]);
-                if (probeScanner) {
-                    transport.transferTimeout = 5000;
-                    EsclScanClient.Reply reply = transport.exchange("GET", "/eSCL/ScannerCapabilities",
+                t.connect();
+                if (trace != null) {
+                    t.transferTimeout = 10000;
+                    EsclScanClient.Reply reply = t.exchange("GET", "/eSCL/ScannerCapabilities",
                             null, null, EsclProtocol.MAX_XML_BYTES);
                     if (reply.status != 200) throw new IOException("ScannerCapabilities HTTP " + reply.status);
-                    EsclProtocol.parseCapabilities(reply.body);
-                    if (transport.closed.get()) throw new IOException("USB session closed after capabilities");
-                    transport.capabilitiesReply = reply;
-                    transport.transferTimeout = TIMEOUT_MS;
+                    t.step("스캔 기능 XML 해석");
+                    EsclProtocol.Capabilities caps = EsclProtocol.parseCapabilities(reply.body, true);
+                    t.event("flatbed=" + caps.platen + " adf=" + caps.feeder
+                            + (caps.feeder ? " fastDpi=" + caps.source(true).dpi : ""));
+                    if (feeder != null && caps.source(feeder) == null) {
+                        t.step(feeder ? "호환되는 자동 급지 설정 없음" : "호환되는 평판 설정 없음");
+                        throw new IOException("Requested source unavailable");
+                    }
+                    t.capabilitiesReply = reply;
+                    t.transferTimeout = TIMEOUT_MS;
                 }
-                return transport;
+                return t;
             } catch (IOException | RuntimeException e) {
-                try { conn.releaseInterface(iface); } catch (Exception ignored) { }
-                conn.close();
+                t.close();
                 if (Thread.currentThread().isInterrupted()) throw new IOException("USB scan cancelled", e);
+                t.event("probe failed");
                 failures.append(" [id=").append(iface.getId()).append(" alt=")
                         .append(iface.getAlternateSetting()).append("] ").append(e.getMessage());
             }
         }
         throw new IOException("USB IPP interface unavailable" + failures);
     }
+
+    private void connect() throws IOException {
+        if (closed.get() || Thread.currentThread().isInterrupted()) throw new IOException("USB cancelled");
+        step("USB 연결 " + usbInterface.getId() + "/" + usbInterface.getAlternateSetting());
+        if (!manager.hasPermission(device)) throw new IOException("USB permission lost");
+        UsbDeviceConnection next = manager.openDevice(device);
+        if (next == null) throw new IOException("Cannot open USB scanner");
+        boolean claimed = false, attached = false;
+        try {
+            step("USB 인터페이스 확보");
+            claimed = next.claimInterface(usbInterface, false);
+            if (!claimed && trace != null) {
+                event("retry claim with kernel driver detach");
+                claimed = next.claimInterface(usbInterface, true);
+            }
+            if (!claimed) throw new IOException("Cannot claim IPP-over-USB interface");
+            if (usbInterface.getAlternateSetting() != 0) {
+                step("USB 스캔 통신 모드 전환");
+                if (!next.setInterface(usbInterface)) throw new IOException("Cannot select IPP-over-USB mode");
+            }
+            synchronized (lifecycle) {
+                if (closed.get() || Thread.currentThread().isInterrupted()) throw new IOException("USB cancelled");
+                connection = next;
+                attached = true;
+                reconnect = false;
+            }
+        } finally {
+            if (!attached) {
+                if (claimed) try { next.releaseInterface(usbInterface); } catch (RuntimeException ignored) { }
+                next.close();
+            }
+        }
+    }
+
+    public EsclProtocol.Capabilities preflight() throws IOException {
+        if (capabilitiesReply == null || trace == null) throw new IOException("Missing capabilities");
+        EsclProtocol.Capabilities caps = EsclProtocol.parseCapabilities(capabilitiesReply.body, true);
+        diagnoseRejection(); // Optional read-only ScannerStatus. Never start a scan here.
+        return caps;
+    }
+
+    @Override public void diagnoseRejection() {
+        if (trace == null || closed.get() || Thread.currentThread().isInterrupted()) return;
+        String original = trace.phase;
+        int code = trace.status;
+        try {
+            EsclScanClient.Reply r = exchange("GET", "/eSCL/ScannerStatus", null, null, EsclProtocol.MAX_XML_BYTES);
+            if (r.status == 200) trace.adfStatus(r.body);
+        } catch (IOException | RuntimeException ignored) { event("status unavailable"); }
+        finally { trace.phase = original; trace.status = code; }
+    }
+
+    @Override public String jobPath(String location) throws IOException {
+        step("스캔 작업 경로 확인");
+        return EsclProtocol.usbJobPath(location);
+    }
+    @Override public boolean paceFeeder() { return trace != null && device.getVendorId() == 0x04f9; }
 
     @Override public String origin() { return "http://localhost"; }
 
@@ -118,6 +227,26 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
             capabilitiesReply = null;
             if ("GET".equals(method) && "/eSCL/ScannerCapabilities".equals(path)
                     && cached.body.length <= limit) return cached;
+        }
+        boolean cleanup = "DELETE".equals(method);
+        String prior = trace == null ? "" : trace.phase;
+        int priorCode = trace == null ? 0 : trace.status;
+        if (reconnect) {
+            event("reopen same interface");
+            try { connect(); }
+            catch (IOException | RuntimeException e) {
+                close();
+                if (cleanup && trace != null) { trace.phase = prior; trace.status = priorCode; }
+                throw e;
+            }
+        }
+        String command = cleanup ? "작업 정리" : "POST".equals(method) ? "스캔 시작 요청"
+                : path.endsWith("/NextDocument") ? "스캔 이미지 수신"
+                : path.endsWith("/ScannerStatus") ? "급지대 상태 확인" : "스캔 기능 조회";
+        if (trace != null) {
+            transferTimeout = cleanup ? 2500 : path.endsWith("/ScannerStatus") ? 4000
+                    : path.endsWith("/ScannerCapabilities") ? 10000
+                    : path.endsWith("/NextDocument") ? TIMEOUT_MS : 20000;
         }
         StringBuilder req = new StringBuilder();
         req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
@@ -135,36 +264,69 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
         // Once a write begins, an IOException can leave the reply stream at an
         // unknown offset. Never reuse that USB connection for another command.
         try {
-            send(header);
-            if (body != null) send(body);
-            UsbHttpResponseHeaders head = UsbHttpResponseHeaders.parse(readHeaders());
+            step(command + " · 송신");
+            if (trace != null && body != null && header.length + body.length <= 8192) {
+                byte[] message = java.util.Arrays.copyOf(header, header.length + body.length);
+                System.arraycopy(body, 0, message, header.length, body.length);
+                send(message);
+            } else {
+                send(header);
+                if (body != null) send(body);
+            }
+            step(command + " · 응답 대기");
+            byte[] rawHead = readHeaders();
+            step(command + " · 응답 해석");
+            UsbHttpResponseHeaders head = UsbHttpResponseHeaders.parse(rawHead);
+            if (trace != null) {
+                trace.status = head.status;
+                event("HTTP " + head.status + (head.connectionClose ? " close" : ""));
+            }
             byte[] content;
             if (head.noBody) content = new byte[0];
             else if (head.chunked) content = readChunked(limit);
             else content = readExact(head.contentLength, limit);
             EsclScanClient.Reply result = new EsclScanClient.Reply(
                     head.status, head.location, head.mediaType, content);
-            if (head.connectionClose) close();
+            event("received bytes=" + content.length);
+            if (head.connectionClose) {
+                if (trace == null) close();
+                else {
+                    if (begin != end) throw new IOException("Unexpected bytes after closed USB response");
+                    disconnect();
+                    reconnect = true; // Reopen only for the next command. Never replay POST or GET.
+                }
+            }
             return result;
         } catch (IOException | RuntimeException failure) {
             try { close(); } catch (RuntimeException ignored) { }
+            event("exchange failed");
             throw failure;
+        } finally {
+            if (cleanup && trace != null) { trace.phase = prior; trace.status = priorCode; }
         }
+    }
+
+    private UsbDeviceConnection active() throws IOException {
+        UsbDeviceConnection c = connection;
+        if (c == null || closed.get() || Thread.currentThread().isInterrupted())
+            throw new IOException("USB scanner is closed");
+        return c;
     }
 
     private void send(byte[] bytes) throws IOException {
         int off = 0;
         while (off < bytes.length) {
-            int n = connection.bulkTransfer(out, bytes, off, Math.min(8192, bytes.length - off), transferTimeout);
+            int n = active().bulkTransfer(out, bytes, off, Math.min(8192, bytes.length - off), transferTimeout);
             if (n <= 0) throw new IOException("USB Bulk OUT failed");
             off += n;
         }
     }
 
     private void fill() throws IOException {
-        if (begin == end) {
-            int n = connection.bulkTransfer(in, input, 0, input.length, transferTimeout);
-            if (n <= 0) throw new IOException("USB Bulk IN failed or timed out");
+        for (int empty = 0; begin == end; empty++) {
+            int n = active().bulkTransfer(in, input, 0, input.length, transferTimeout);
+            if (n < 0 || (n == 0 && empty >= 3)) throw new IOException("USB Bulk IN failed or timed out");
+            if (n == 0) { event("zero-length packet"); continue; }
             begin = 0;
             end = n;
         }
@@ -252,7 +414,14 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
         // Do not acquire exchange()'s monitor: UI cancellation must be able
         // to close the USB connection while a bulkTransfer is blocked.
         if (!closed.compareAndSet(false, true)) return;
-        try { connection.releaseInterface(usbInterface); } catch (RuntimeException ignored) { }
-        connection.close();
+        disconnect();
+    }
+
+    private void disconnect() {
+        UsbDeviceConnection c;
+        synchronized (lifecycle) { c = connection; connection = null; }
+        if (c == null) return;
+        try { c.releaseInterface(usbInterface); } catch (RuntimeException ignored) { }
+        try { c.close(); } catch (RuntimeException ignored) { }
     }
 }

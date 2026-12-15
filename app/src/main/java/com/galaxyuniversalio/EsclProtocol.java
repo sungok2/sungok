@@ -24,7 +24,11 @@ public final class EsclProtocol {
     public static final class Source {
         public final int dpi, width, height;
         public final String colorMode, format;
-        Source(int dpi, int width, int height, String colorMode, String format) {
+        final boolean extendedFormat, documentIntent;
+        Source(int dpi, int width, int height, String colorMode, String format,
+                boolean extendedFormat, boolean documentIntent) {
+            this.extendedFormat = extendedFormat;
+            this.documentIntent = documentIntent;
             this.dpi = dpi; this.width = width; this.height = height;
             this.colorMode = colorMode; this.format = format;
         }
@@ -100,11 +104,11 @@ public final class EsclProtocol {
             if (width < 1000 || height < 1000) continue;
             NodeList profiles = src.getElementsByTagNameNS("*", "SettingProfile");
             if (profiles.getLength() == 0) {
-                Source candidate = profile(src, width, height, targetDpi);
+                Source candidate = profile(src, src, width, height, targetDpi);
                 if (candidate != null) return candidate;
             } else {
                 for (int j = 0; j < profiles.getLength(); j++) {
-                    Source candidate = profile((Element) profiles.item(j), width, height, targetDpi);
+                    Source candidate = profile(src, (Element) profiles.item(j), width, height, targetDpi);
                     if (candidate != null) return candidate;
                 }
             }
@@ -112,7 +116,7 @@ public final class EsclProtocol {
         return null;
     }
 
-    private static Source profile(Element scope, int width, int height, int targetDpi) {
+    private static Source profile(Element src, Element scope, int width, int height, int targetDpi) {
         String format = value(scope, "DocumentFormat", "image/jpeg")
                 || value(scope, "DocumentFormatExt", "image/jpeg") ? "image/jpeg"
                 : value(scope, "DocumentFormat", "image/png")
@@ -137,7 +141,9 @@ public final class EsclProtocol {
             } catch (NumberFormatException ignored) { }
         }
         if (dpi == 0 && nextHigher != Integer.MAX_VALUE) dpi = nextHigher;
-        return dpi == 0 ? null : new Source(dpi, width, height, color, format);
+        return dpi == 0 ? null : new Source(dpi, width, height, color, format,
+                value(scope, "DocumentFormatExt", format),
+                value(src, "SupportedIntent", "Document") || value(src, "Intent", "Document"));
     }
 
     private static int dimension(Element parent, String local, int fallback) {
@@ -166,6 +172,7 @@ public final class EsclProtocol {
                 + "<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" "
                 + "xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">"
                 + "<pwg:Version>2.0</pwg:Version>"
+                + (src.documentIntent ? "<scan:Intent>Document</scan:Intent>" : "")
                 + "<pwg:ScanRegions><pwg:ScanRegion>"
                 + "<pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>"
                 + "<pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset>"
@@ -174,11 +181,34 @@ public final class EsclProtocol {
                 + "<pwg:InputSource>" + input + "</pwg:InputSource>"
                 + "<scan:ColorMode>" + src.colorMode + "</scan:ColorMode>"
                 + "<pwg:DocumentFormat>" + src.format + "</pwg:DocumentFormat>"
-                + "<scan:DocumentFormatExt>" + src.format + "</scan:DocumentFormatExt>"
+                + (src.extendedFormat ? "<scan:DocumentFormatExt>" + src.format + "</scan:DocumentFormatExt>" : "")
                 + "<scan:XResolution>" + src.dpi + "</scan:XResolution>"
                 + "<scan:YResolution>" + src.dpi + "</scan:YResolution>"
+                + (feeder ? "<scan:Duplex>false</scan:Duplex>" : "")
                 + "</scan:ScanSettings>";
         return xml.getBytes(StandardCharsets.UTF_8);
+    }
+
+    // A USB scanner can describe a job with its LAN hostname. Extract only the
+    // validated path. Never look up the host, open a socket or follow a redirect.
+    public static String usbJobPath(String location) throws IOException {
+        if (location == null || location.isEmpty() || location.length() > 2048)
+            throw new IOException("Missing eSCL job Location");
+        try {
+            URI u = new URI(location.trim());
+            if (u.getRawQuery() != null || u.getRawFragment() != null || u.getRawUserInfo() != null
+                    || u.isOpaque() || location.trim().startsWith("//"))
+                throw new IOException("Invalid USB job URI");
+            if (u.isAbsolute() && (u.getHost() == null || u.getPort() > 65535
+                    || !("http".equalsIgnoreCase(u.getScheme()) || "https".equalsIgnoreCase(u.getScheme()))))
+                throw new IOException("Invalid USB job origin");
+            String path = u.getRawPath();
+            if (path.startsWith("ScanJobs/")) path = "/eSCL/" + path;
+            if (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+            return jobPath(path, "http://localhost");
+        } catch (java.net.URISyntaxException e) {
+            throw new IOException("Malformed USB scan job URI");
+        }
     }
 
     public static String jobPath(String location, String expectedOrigin) throws IOException {
@@ -186,7 +216,8 @@ public final class EsclProtocol {
             throw new IOException("Missing eSCL job Location");
         try {
             URI u = new URI(location.trim());
-            if (u.getFragment() != null || u.getRawQuery() != null || u.getUserInfo() != null)
+            if (u.getFragment() != null || u.getRawQuery() != null || u.getUserInfo() != null
+                    || location.trim().startsWith("//"))
                 throw new IOException("Invalid scan job URI");
             if (u.isAbsolute()) {
                 URI origin = new URI(expectedOrigin);

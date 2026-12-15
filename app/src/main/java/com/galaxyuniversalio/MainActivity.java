@@ -128,7 +128,10 @@ public final class MainActivity extends Activity {
     private Button printerProbeButton;
     private Button rawPrintButton;
     private Button ptpImportButton;
-    private Button usbEsclButton;
+    private Button usbEsclButton, usbCheckButton;
+    private LinearLayout usbScanCard;
+    private CheckBox usbFeeder;
+    private String lastUsbTrace = "";
     private Button ippPdfButton;
     private Button wfProfileButton;
     private Button wfPs3PdfButton;
@@ -188,6 +191,7 @@ public final class MainActivity extends Activity {
                 }
                 notice = granted ? "USB 접근 권한이 승인되었습니다."
                         : "USB 권한이 없거나 장치가 분리되었습니다.";
+                if (activePage == 0 && !scanInProgress.get()) scanStatus(notice);
             } else if (intent != null
                     && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())) {
                 rememberAttachedDevice(intent);
@@ -220,6 +224,7 @@ public final class MainActivity extends Activity {
         }
         if (state != null) {
             pendingExportReport = state.getString(STATE_EXPORT_SNAPSHOT);
+            if (state.getString("lastUsbTrace") != null) lastUsbTrace = state.getString("lastUsbTrace");
             activePage = state.getInt(STATE_PAGE);
             reportExpanded = state.getBoolean(STATE_SHOW_REPORT, false);
             selectedDevicePath = state.getString(STATE_SELECTED_USB);
@@ -256,6 +261,7 @@ public final class MainActivity extends Activity {
             serialCheckbox.setChecked(state.getBoolean(STATE_SERIAL, false));
             lanHostInput.setText(state.getString(STATE_LAN_ADDRESS));
             feederCheck.setChecked(state.getBoolean(STATE_FEEDER_SELECTED, false));
+            usbFeeder.setChecked(state.getBoolean("usbFeeder", true));
         }
         if (state == null && rememberAttachedDevice(getIntent())) activePage = 2;
         showPage(activePage);
@@ -441,7 +447,7 @@ public final class MainActivity extends Activity {
         discoverLan.setOnClickListener(v -> discoverLanScanners());
         addButton(scanCard, discoverLan);
         feederCheck = new CheckBox(this);
-        feederCheck.setText("자동 급지(ADF)로 여러 장 스캔 · USB 고속 모드");
+        feederCheck.setText("자동 급지(ADF)로 여러 장 스캔");
         feederCheck.setTextSize(14);
         feederCheck.setTextColor(INK);
         feederCheck.setMinHeight(dp(48));
@@ -453,18 +459,30 @@ public final class MainActivity extends Activity {
         addButton(scanCard, lanScan);
         addText(scanCard, "스캐너와 같은 네트워크 연결 필요 · 평판 1장 또는 ADF 최대 12장 · JPEG/PNG 입력",
                 12, MUTED, false, 0);
-        addCard(scanPanel, scanCard);
 
-        LinearLayout usbScanCard = card();
-        addText(usbScanCard, "USB 케이블로 스캔", 17, INK, true, 6);
-        addText(usbScanCard, "IPP-over-USB eSCL을 지원하는 기기에서만 이용할 수 있습니다. 장치·진단에서 USB 권한을 먼저 허용하세요.",
+        usbScanCard = card();
+        addText(usbScanCard, "USB 케이블로 스캔", 20, INK, true, 5);
+        addText(usbScanCard, "선택한 USB 장치와 직접 통신합니다. 연결 검사는 종이를 급지하지 않습니다.",
                 13, MUTED, false, 8);
+        usbFeeder = new CheckBox(this);
+        usbFeeder.setText("자동 급지 고속 모드 · 끄면 평판 1장");
+        usbFeeder.setChecked(true);
+        usbFeeder.setMinHeight(dp(48));
+        usbFeeder.setTextColor(INK);
+        usbScanCard.addView(usbFeeder);
+        usbCheckButton = new Button(this);
+        usbCheckButton.setText("USB 스캔 연결 검사");
+        styleButton(usbCheckButton, false);
+        usbCheckButton.setOnClickListener(v -> inspectUsbScanner());
+        addButton(usbScanCard, usbCheckButton);
         usbEsclButton = new Button(this);
         usbEsclButton.setText("USB 스캔 → PDF 저장");
-        styleButton(usbEsclButton, false);
+        styleButton(usbEsclButton, true);
         usbEsclButton.setOnClickListener(v -> chooseEsclPdfDestination(true));
         addButton(usbScanCard, usbEsclButton);
-        addCard(scanPanel, usbScanCard);
+        addText(usbScanCard, "저장 위치를 선택하면 시작합니다. 단면 최대 12장 · 총 32 MiB · A4 기준",
+                12, MUTED, false, 0);
+        usbScanCard.setVisibility(View.GONE);
 
         LinearLayout progressCard = card();
         addText(progressCard, "스캔 진행 상태", 15, INK, true, 6);
@@ -483,6 +501,8 @@ public final class MainActivity extends Activity {
         progressCard.setVisibility(View.GONE);
         scanProgressCard = progressCard;
         addCard(scanPanel, progressCard);
+        addCard(scanPanel, usbScanCard);
+        addCard(scanPanel, scanCard);
         addText(scanPanel, "일부 제조사 전용 스캐너는 이 앱에서 지원하지 않습니다. 민감한 문서는 신뢰할 수 있는 네트워크에서만 스캔하세요.",
                 12, MUTED, false, 12);
         root.addView(scanPanel);
@@ -777,7 +797,13 @@ public final class MainActivity extends Activity {
     }
 
     private void setScanUiBusy(boolean busy) {
-        if (scanProgressCard != null) scanProgressCard.setVisibility(busy ? View.VISIBLE : View.GONE);
+        if (scanProgressCard != null) {
+            scanProgressCard.setVisibility(busy ? View.VISIBLE : View.GONE);
+            scanProgressCard.setKeepScreenOn(busy);
+        }
+        if (activePage == 0 && wholePage != null) wholePage.scrollTo(0, 0);
+        usbFeeder.setEnabled(!busy);
+        updatePermissionButton();
         if (scanProgress != null) scanProgress.setVisibility(busy ? View.VISIBLE : View.GONE);
         if (cancelScanButton != null) {
             cancelScanButton.setEnabled(busy);
@@ -866,7 +892,8 @@ public final class MainActivity extends Activity {
                 : "Android가 USB 장치 " + devices.size() + "개를 열거했습니다. 사용할 장치를 선택하세요.");
         if (!notice.isEmpty()) status += "\n" + notice;
         if (!catalogWarning.isEmpty()) status += "\n" + catalogWarning;
-        statusView.setText(status);
+        pageStatus[2] = status;
+        if (activePage == 2) statusView.setText(status);
         return true;
     }
 
@@ -956,7 +983,9 @@ public final class MainActivity extends Activity {
             printerProbeButton.setEnabled(false);
             rawPrintButton.setEnabled(false);
             ptpImportButton.setEnabled(false);
+            usbScanCard.setVisibility(View.GONE);
             usbEsclButton.setEnabled(false);
+            usbCheckButton.setEnabled(false);
             ippPdfButton.setEnabled(false);
             wfPs3PdfButton.setEnabled(false);
             return;
@@ -969,7 +998,11 @@ public final class MainActivity extends Activity {
             printerProbeButton.setEnabled(hasPermission && printer != null);
             rawPrintButton.setEnabled(hasPermission && printer != null && printer.rawCapable);
             ptpImportButton.setEnabled(hasPermission && PtpUsbTransport.select(device) != null);
-            usbEsclButton.setEnabled(hasPermission && UsbEsclHttpTransport.supports(device));
+            boolean candidate = UsbEsclHttpTransport.supports(device);
+            usbScanCard.setVisibility(candidate ? View.VISIBLE : View.GONE);
+            usbEsclButton.setEnabled(candidate && hasPermission && !scanInProgress.get());
+            usbCheckButton.setEnabled(candidate && !scanInProgress.get());
+            usbCheckButton.setText(hasPermission ? "USB 스캔 연결 검사" : "USB 접근 허용");
             ippPdfButton.setEnabled(hasPermission && UsbEsclHttpTransport.supports(device));
             wfPs3PdfButton.setEnabled(hasPermission && printer != null && printer.rawCapable
                     && wfC5390Profile != null);
@@ -978,7 +1011,9 @@ public final class MainActivity extends Activity {
             printerProbeButton.setEnabled(false);
             rawPrintButton.setEnabled(false);
             ptpImportButton.setEnabled(false);
+            usbScanCard.setVisibility(View.GONE);
             usbEsclButton.setEnabled(false);
+            usbCheckButton.setEnabled(false);
             ippPdfButton.setEnabled(false);
             wfPs3PdfButton.setEnabled(false);
         }
@@ -1012,7 +1047,7 @@ public final class MainActivity extends Activity {
 
     private void updateReport(List<UsbDevice> devices) {
         StringBuilder report = new StringBuilder(4096);
-        report.append("Galaxy Universal I/O v0.13.2 진단 보고서\n");
+        report.append("Galaxy Universal I/O v0.13.3 진단 보고서\n");
         report.append("생성 시각: ").append(timestamp()).append('\n');
         report.append("단말: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         report.append("Android API: ").append(Build.VERSION.SDK_INT).append('\n');
@@ -1048,6 +1083,7 @@ public final class MainActivity extends Activity {
         if (!catalogWarning.isEmpty()) report.append("- ").append(catalogWarning).append('\n');
         if (!latestPrinterProbe.isEmpty()) report.append("\n[마지막 프린터 상태 조회]\n")
                 .append(latestPrinterProbe).append('\n');
+        if (!lastUsbTrace.isEmpty()) report.append("\n[마지막 USB 스캔]\n").append(lastUsbTrace);
         latestReport = report.toString();
         reportView.setText(latestReport);
     }
@@ -1121,7 +1157,11 @@ public final class MainActivity extends Activity {
 
     private void createReportDocument() {
         if (latestReport.isEmpty()) refreshInventory();
-        pendingExportReport = latestReport; // Freeze content before the external picker opens.
+        exportReport(latestReport);
+    }
+
+    private void exportReport(String snapshot) {
+        pendingExportReport = snapshot; // Freeze content before the external picker opens.
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("text/plain");
@@ -1598,6 +1638,25 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void scanStatus(String message) {
+        pageStatus[0] = message;
+        if (activePage == 0) statusView.setText(message);
+    }
+
+    private void inspectUsbScanner() {
+        if (scanInProgress.get()) return;
+        UsbDevice d = selectedDevice();
+        if (d == null || !UsbEsclHttpTransport.supports(d)) {
+            scanStatus("장치 · 진단에서 USB 스캔 장치를 선택하세요.");
+            return;
+        }
+        if (!safeUsbPermission(d)) {
+            requestSelectedDevicePermission();
+            return;
+        }
+        runScan(null, true, usbFeeder.isChecked(), null, d.getDeviceName(), d.getVendorId(), d.getProductId(), true);
+    }
+
     private void chooseEsclPdfDestination(boolean usb) {
         if (scanInProgress.get()) {
             statusView.setText("스캔이 진행 중입니다. 완료 또는 취소 후 다시 실행하세요.");
@@ -1619,7 +1678,7 @@ public final class MainActivity extends Activity {
             catch (IOException e) { statusView.setText("LAN 주소 오류: " + e.getMessage()); return; }
         }
         pendingScanUsb = usb;
-        pendingScanFeeder = feederCheck.isChecked();
+        pendingScanFeeder = usb ? usbFeeder.isChecked() : feederCheck.isChecked();
         if (!usb && !pendingScanHost.startsWith("https://")) {
             new AlertDialog.Builder(this)
                     .setTitle("암호화되지 않은 스캔 연결")
@@ -1653,56 +1712,93 @@ public final class MainActivity extends Activity {
         if (transport != null) {
             try { transport.close(); } catch (Exception ignored) { }
         }
-        statusView.setText("취소 요청됨 · 연결 종료 및 작업 정리 중");
+        scanStatus("취소 요청됨 · 연결 종료 및 작업 정리 중");
     }
 
     private void saveEsclPdf(Uri destination, boolean usb, boolean feeder, String host,
             String path, int vid, int pid) {
+        runScan(destination, usb, feeder, host, path, vid, pid, false);
+    }
+
+    private void runScan(Uri destination, boolean usb, boolean feeder, String host,
+            String path, int vid, int pid, boolean checkOnly) {
         if (!scanInProgress.compareAndSet(false, true)) {
-            statusView.setText("다른 스캔이 진행 중입니다.");
+            scanStatus("다른 스캔이 진행 중입니다.");
             return;
         }
         scanCancellationRequested = false;
         setScanUiBusy(true);
-        statusView.setText("스캔 중 · 최대 12장 / 총 32MiB");
+        scanStatus(checkOnly ? "스캐너 기능과 급지대 상태를 확인합니다."
+                : "스캔 중 · 최대 12장 / 총 32 MiB");
         try {
             writer.execute(() -> {
                 scanWorker = Thread.currentThread();
                 String outcome;
+                boolean completed = false;
+                UsbEsclHttpTransport.Trace trace = usb ? new UsbEsclHttpTransport.Trace() : null;
                 long startNanos = System.nanoTime();
                 try {
                     if (scanCancellationRequested) throw new IOException("스캔 취소됨");
-                    try (EsclScanClient.Transport transport = openScannerTransport(usb, host, path, vid, pid)) {
+                    try (EsclScanClient.Transport transport = openScannerTransport(usb, host, path, vid, pid,
+                            checkOnly ? null : Boolean.valueOf(feeder), trace)) {
                         activeScanTransport = transport;
                         if (scanCancellationRequested) throw new IOException("스캔 취소됨");
-                        List<byte[]> pages = EsclScanClient.scan(transport, feeder, usb && feeder, count ->
-                            runOnUiThread(() -> { if (!isDestroyed() && !scanCancellationRequested)
-                                statusView.setText("eSCL 문서 스캔: " + count + "페이지 수신"); }));
-                        if (scanCancellationRequested || Thread.currentThread().isInterrupted())
-                            throw new IOException("스캔 취소됨");
-                        long bytes = StagedPdfExport.write(getCacheDir(),
-                                sink -> ScannedPdfWriter.write(pages, sink),
-                                () -> getContentResolver().openOutputStream(destination, "wt"));
-                        outcome = "eSCL PDF 저장 완료: " + pages.size() + "페이지 / "
-                                + bytes + " bytes / " + ((System.nanoTime() - startNanos) / 100_000_000L) / 10.0 + "초";
+                        if (checkOnly) {
+                            EsclProtocol.Capabilities caps = ((UsbEsclHttpTransport) transport).preflight();
+                            outcome = "USB 스캔 기능 응답 확인\n"
+                                    + (caps.feeder ? "자동 급지 · " + caps.source(true).dpi + " dpi · "
+                                            + caps.source(true).format : "호환되는 자동 급지 설정 없음")
+                                    + (caps.platen ? "\n평판 사용 가능" : "")
+                                    + (trace.adfMessage().isEmpty() ? "\n급지대 상태 미확인" : "\n" + trace.adfMessage())
+                                    + "\n실제 급지와 이미지 수신은 PDF 저장을 눌러 확인하세요.";
+                        } else {
+                            List<byte[]> pages = EsclScanClient.scan(transport, feeder, usb && feeder, count ->
+                                runOnUiThread(() -> { if (!isDestroyed() && !scanCancellationRequested)
+                                    scanStatus("문서 스캔 · " + count + "페이지 수신"); }));
+                            if (scanCancellationRequested || Thread.currentThread().isInterrupted())
+                                throw new IOException("스캔 취소됨");
+                            if (trace != null) trace.writingPdf(pages.size());
+                            long bytes = StagedPdfExport.write(getCacheDir(),
+                                    sink -> ScannedPdfWriter.write(pages, sink),
+                                    () -> getContentResolver().openOutputStream(destination, "wt"));
+                            outcome = "PDF 저장 완료 · " + pages.size() + "페이지 / "
+                                    + bytes + " bytes / " + ((System.nanoTime() - startNanos) / 100_000_000L) / 10.0 + "초";
+                        }
+                        completed = true;
                     }
                 } catch (Exception e) {
+                    completed = false;
                     outcome = scanCancellationRequested || Thread.currentThread().isInterrupted()
-                            ? "스캔 취소됨. 저장 선택기에 만든 빈 파일은 파일 앱에서 삭제할 수 있습니다."
-                            : "eSCL 스캔 실패: " + e.getMessage()
-                                + " (저장 대상에 불완전한 파일이 남아 있을 수 있습니다)";
+                            ? "스캔 취소됨" + (checkOnly ? "" : " · 저장 위치에 빈 파일이 남을 수 있습니다.")
+                            : usb ? usbFailure(trace, e, checkOnly)
+                            : "eSCL 스캔 실패 · " + e.getMessage();
                 } finally {
                     activeScanTransport = null;
                     scanWorker = null;
-                    scanInProgress.set(false);
                 }
-                String result = outcome;
+                boolean cancelled = scanCancellationRequested && !completed;
+                boolean success = completed && !(scanCancellationRequested && checkOnly);
+                String result = scanCancellationRequested && checkOnly ? "연결 검사 취소됨" : outcome;
+                String snapshot = usb ? trace.report(vid, pid, checkOnly ? "CHECK" : feeder ? "ADF" : "PLATEN",
+                        success ? "OK" : scanCancellationRequested ? "CANCEL" : "FAIL") : "";
                 runOnUiThread(() -> {
-                    if (!isDestroyed()) {
-                        setScanUiBusy(false);
-                        statusView.setText(result);
-                        if (!result.startsWith("스캔 취소됨")) {
-                            feedbackOutcome(result.startsWith("eSCL PDF 저장 완료:"));
+                    scanInProgress.set(false);
+                    if (isDestroyed()) return;
+                    setScanUiBusy(false);
+                    scanStatus(result);
+                    if (usb) {
+                        lastUsbTrace = snapshot;
+                        updateReport(displayedDevices);
+                    }
+                    if (!cancelled && !scanCancellationRequested) {
+                        feedbackOutcome(success);
+                        if (usb && (!success || checkOnly) && activePage == 0 && !isFinishing()) {
+                            new AlertDialog.Builder(this)
+                                    .setTitle(checkOnly ? "USB 스캔 연결 검사" : "USB 스캔 실패")
+                                    .setMessage(result)
+                                    .setPositiveButton("확인", null)
+                                    .setNegativeButton("진단 저장", (dialog, which) -> exportReport(snapshot))
+                                    .show();
                         }
                     }
                 });
@@ -1710,19 +1806,35 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException rejected) {
             scanInProgress.set(false);
             setScanUiBusy(false);
-            statusView.setText("스캔 작업을 시작할 수 없습니다.");
+            scanStatus("스캔 작업을 시작할 수 없습니다.");
         }
     }
 
+    private String usbFailure(UsbEsclHttpTransport.Trace trace, Exception error, boolean checkOnly) {
+        String step = trace.lastStep();
+        String help;
+        String message = error.getMessage();
+        if (message != null && message.startsWith("ADF contains more")) help = "12장 이하로 나눠 스캔하세요.";
+        else if (message != null && (message.contains("32MiB") || message.contains("size limit")))
+            help = "스캔 용량 제한을 넘었습니다. 원본 수를 줄여 주세요.";
+        else if (step.contains("PDF 저장")) help = "저장 공간과 저장 위치 접근 권한을 확인하세요.";
+        else if (step.contains("인터페이스 확보")) help = "다른 인쇄·스캔 앱을 종료한 뒤 다시 연결하세요.";
+        else if (step.contains("스캔 기능 조회")) help = "스캐너 기능 응답을 확인하지 못했습니다. 복합기를 깨운 뒤 다시 검사하세요.";
+        else if (step.contains("자동 급지 설정 없음")) help = "자동 급지 고속 모드를 끄고 평판을 검사하세요.";
+        else help = "복합기 화면의 작업 상태와 급지대를 확인하세요.";
+        return step + "\n" + help + (checkOnly ? "" : "\n저장 위치에 빈 파일이 남을 수 있습니다.")
+                + "\n진단 저장에는 문서 내용과 일련번호가 포함되지 않습니다.";
+    }
+
     private EsclScanClient.Transport openScannerTransport(boolean usb, String host,
-            String path, int vid, int pid) throws IOException {
+            String path, int vid, int pid, Boolean feeder, UsbEsclHttpTransport.Trace trace) throws IOException {
         if (!usb) return new LanEsclTransport(host);
         if (usbManager == null || path == null) throw new IOException("USB scanner not selected");
         UsbDevice device = usbManager.getDeviceList().get(path);
         if (device == null || device.getVendorId() != vid || device.getProductId() != pid
                 || !usbManager.hasPermission(device) || !UsbEsclHttpTransport.supports(device))
             throw new IOException("USB scanner disconnected or permission revoked");
-        return UsbEsclHttpTransport.openScanner(usbManager, device);
+        return UsbEsclHttpTransport.openScanner(usbManager, device, feeder, trace);
     }
 
     private void choosePdfForSystemPrint() {
@@ -1822,6 +1934,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         outState.putString(STATE_EXPORT_SNAPSHOT, pendingExportReport);
+        outState.putString("lastUsbTrace", lastUsbTrace);
+        outState.putBoolean("usbFeeder", usbFeeder.isChecked());
         outState.putBoolean(STATE_SERIAL, serialCheckbox.isChecked());
         outState.putInt(STATE_PAGE, activePage);
         outState.putBoolean(STATE_SHOW_REPORT, reportExpanded);

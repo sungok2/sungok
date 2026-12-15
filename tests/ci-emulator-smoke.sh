@@ -6,6 +6,21 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-ci-evidence}"
 mkdir -p "$EVIDENCE_DIR"
 adb wait-for-device
 adb install -r "$APK"
+# Runtime check of the APK's parser, scan state machine and PDF encoder. Only
+# the fixture is in the test dex, all production classes load from the APK.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+sdk="$ANDROID_HOME/platforms/android-36/android.jar"
+javac -source 17 -target 17 -encoding UTF-8 -cp "$sdk" -d "$tmp" tests/AndroidScanSmoke.java \
+  app/src/main/java/com/galaxyuniversalio/{EsclProtocol,EsclScanClient,ScannedPdfWriter,JpegPdf}.java
+"$ANDROID_HOME/build-tools/36.0.0/d8" --lib "$sdk" --classpath "$tmp" --min-api 33 \
+  --output "$tmp/fixture.jar" "$tmp"/com/galaxyuniversalio/AndroidScanSmoke*.class
+adb push "$tmp/fixture.jar" /data/local/tmp/fixture.jar
+adb push "$APK" /data/local/tmp/scancheck.apk
+adb shell 'CLASSPATH=/data/local/tmp/fixture.jar:/data/local/tmp/scancheck.apk app_process / com.galaxyuniversalio.AndroidScanSmoke' \
+  | tee "$EVIDENCE_DIR"/scan-runtime.txt
+grep -F "PASS Android 13 mock ADF" "$EVIDENCE_DIR"/scan-runtime.txt
+adb shell rm -f /data/local/tmp/fixture.jar /data/local/tmp/scancheck.apk
 adb logcat -c
 adb shell am start -W -n "$PKG/com.galaxyuniversalio.MainActivity" | tee "$EVIDENCE_DIR"/launch.txt
 sleep 4
