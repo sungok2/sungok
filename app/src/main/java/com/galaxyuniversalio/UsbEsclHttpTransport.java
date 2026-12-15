@@ -33,6 +33,16 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
         private String phase = "USB 권한 및 장치 확인";
         private String adf = "";
         private int status;
+        private final boolean inspect;
+        private boolean descriptorChecked;
+        private int basicCaps = -1;
+        public Trace() { this(false); }
+        public Trace(boolean inspect) { this.inspect = inspect; }
+        public String descriptorHint() {
+            if (basicCaps < 0) return "";
+            return (basicCaps & 2) != 0 ? "USB 장치 정보에 스캔 기능 표시됨"
+                    : "USB 장치 정보에 스캔 기능 표시 없음";
+        }
         private void event(String text) {
             if (events.length() > 7500) events.delete(0, events.indexOf("\n", 1500) + 1);
             events.append((System.nanoTime() - start) / 1_000_000L).append("ms ").append(text).append('\n');
@@ -108,16 +118,21 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     }
 
     public static UsbEsclHttpTransport open(UsbManager manager, UsbDevice device) throws IOException {
-        return openScanner(manager, device, null, null);
+        return openSession(manager, device, null, null);
     }
 
     public static UsbEsclHttpTransport openScanner(UsbManager manager, UsbDevice device) throws IOException {
         return openScanner(manager, device, null, new Trace());
     }
 
-    /** feeder=null accepts either source for read-only preflight. A null trace
-     * is reserved for the generic IPP printing transport (no scanner probes). */
+    /** A specific source must be confirmed on the selected interface, both
+     * during inspection and when starting an actual job. */
     public static UsbEsclHttpTransport openScanner(UsbManager manager, UsbDevice device,
+            Boolean feeder, Trace trace) throws IOException {
+        return openSession(manager, device, feeder, trace == null ? new Trace() : trace);
+    }
+
+    private static UsbEsclHttpTransport openSession(UsbManager manager, UsbDevice device,
             Boolean feeder, Trace trace) throws IOException {
         if (manager == null || device == null || !manager.hasPermission(device))
             throw new IOException("USB scanner permission missing");
@@ -132,9 +147,19 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
             try {
                 t.connect();
                 if (trace != null) {
-                    t.transferTimeout = 10000;
-                    EsclScanClient.Reply reply = t.exchange("GET", "/eSCL/ScannerCapabilities",
-                            null, null, EsclProtocol.MAX_XML_BYTES);
+                    if (trace.inspect && !trace.descriptorChecked) t.inspectDescriptor();
+                    EsclScanClient.Reply reply = t.readCapabilities();
+                    if (reply.status == 503) {
+                        // A waking device can be temporarily busy. Only a framed, explicitly
+                        // rejected read-only capabilities request may be retried.
+                        t.event("busy; retry capabilities once");
+                        try { Thread.sleep(750L); }
+                        catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Inspection interrupted", ex);
+                        }
+                        reply = t.readCapabilities();
+                    }
                     if (reply.status != 200) throw new IOException("ScannerCapabilities HTTP " + reply.status);
                     t.step("스캔 기능 XML 해석");
                     EsclProtocol.Capabilities caps = EsclProtocol.parseCapabilities(reply.body, true);
@@ -157,6 +182,30 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
             }
         }
         throw new IOException("USB IPP interface unavailable" + failures);
+    }
+
+    private EsclScanClient.Reply readCapabilities() throws IOException {
+        return exchange("GET", "/eSCL/ScannerCapabilities", null, null, EsclProtocol.MAX_XML_BYTES);
+    }
+
+    // IPP-over-USB 1.0 section 4.3, class-specific Device Info Descriptor.
+    // Some firmware omits it. Always require a real eSCL response and never
+    // reject a working scanner based on this advisory bitfield.
+    private void inspectDescriptor() throws IOException {
+        trace.descriptorChecked = true;
+        byte[] info = new byte[256];
+        UsbDeviceConnection c = active();
+        try {
+            int n = c.controlTransfer(0x80, 6, 0x2100, 0, info, info.length, 1200);
+            if (n >= 10 && (info[0] & 255) >= 10 && (info[0] & 255) <= n && info[1] == 0x21
+                    && info[2] == 1 && info[3] != 0 && info[4] == 0 && info[5] == 4) {
+                int bits = (info[6] & 255) | ((info[7] & 255) << 8);
+                if (bits != 0) trace.basicCaps = bits;
+            }
+        } catch (RuntimeException ignored) { }
+        event(trace.basicCaps < 0 ? "USB basic caps unavailable"
+                : "USB basic caps=" + Integer.toHexString(trace.basicCaps)
+                        + " scanBit=" + ((trace.basicCaps & 2) != 0));
     }
 
     private void connect() throws IOException {
@@ -222,6 +271,9 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
             String mediaType, byte[] body, int limit) throws IOException {
         if (closed.get()) throw new IOException("USB scanner is closed");
         UsbHttpRequestPolicy.validate(method, path, mediaType, body, limit);
+        if (trace != null && trace.inspect && !("GET".equals(method)
+                && ("/eSCL/ScannerCapabilities".equals(path) || "/eSCL/ScannerStatus".equals(path))))
+            throw new IOException("Inspection is read-only");
         if (capabilitiesReply != null) {
             EsclScanClient.Reply cached = capabilitiesReply;
             capabilitiesReply = null;
@@ -276,11 +328,21 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
             step(command + " · 응답 대기");
             byte[] rawHead = readHeaders();
             step(command + " · 응답 해석");
-            UsbHttpResponseHeaders head = UsbHttpResponseHeaders.parse(rawHead);
+            UsbHttpResponseHeaders head;
+            try { head = UsbHttpResponseHeaders.parse(rawHead); }
+            catch (IOException badHeader) {
+                String line = new String(rawHead, 0, Math.min(rawHead.length, 12), StandardCharsets.US_ASCII);
+                if (line.matches("HTTP/1\\.[01] [0-9]{3}") && trace != null) {
+                    trace.status = Integer.parseInt(line.substring(9));
+                    event("invalid framing HTTP " + trace.status);
+                }
+                throw badHeader;
+            }
             if (trace != null) {
                 trace.status = head.status;
                 event("HTTP " + head.status + (head.connectionClose ? " close" : ""));
             }
+            if (trace != null) trace.phase = command + " · 데이터 수신";
             byte[] content;
             if (head.noBody) content = new byte[0];
             else if (head.chunked) content = readChunked(limit);
@@ -317,7 +379,10 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
         int off = 0;
         while (off < bytes.length) {
             int n = active().bulkTransfer(out, bytes, off, Math.min(8192, bytes.length - off), transferTimeout);
-            if (n <= 0) throw new IOException("USB Bulk OUT failed");
+            if (n <= 0) {
+                event("bulk OUT failed");
+                throw new IOException("USB Bulk OUT failed");
+            }
             off += n;
         }
     }
@@ -325,7 +390,10 @@ public final class UsbEsclHttpTransport implements EsclScanClient.Transport {
     private void fill() throws IOException {
         for (int empty = 0; begin == end; empty++) {
             int n = active().bulkTransfer(in, input, 0, input.length, transferTimeout);
-            if (n < 0 || (n == 0 && empty >= 3)) throw new IOException("USB Bulk IN failed or timed out");
+            if (n < 0 || (n == 0 && empty >= 3)) {
+                event("bulk IN failed or timed out");
+                throw new IOException("USB Bulk IN failed or timed out");
+            }
             if (n == 0) { event("zero-length packet"); continue; }
             begin = 0;
             end = n;

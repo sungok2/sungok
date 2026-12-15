@@ -787,6 +787,7 @@ public final class MainActivity extends Activity {
             tabs[i].setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
             tabs[i].setContentDescription(tabs[i].getText() + (selected ? ", 선택됨" : ", 선택 가능"));
         }
+        if (activePage == 0 && !scanInProgress.get()) showUsbScanHint();
         if (wholePage != null) wholePage.scrollTo(0, 0);
         if (changed && android.animation.ValueAnimator.areAnimatorsEnabled()) {
             LinearLayout shown = activePage == 0 ? scanPanel
@@ -894,6 +895,7 @@ public final class MainActivity extends Activity {
         if (!catalogWarning.isEmpty()) status += "\n" + catalogWarning;
         pageStatus[2] = status;
         if (activePage == 2) statusView.setText(status);
+        if (activePage == 0 && !scanInProgress.get() && inventoryChanged) showUsbScanHint();
         return true;
     }
 
@@ -1643,6 +1645,16 @@ public final class MainActivity extends Activity {
         if (activePage == 0) statusView.setText(message);
     }
 
+    private void showUsbScanHint() {
+        if (!lastUsbTrace.isEmpty()) return;
+        UsbDevice d = selectedDevice();
+        if (d == null) scanStatus("USB 미감지 · 장치 탭에서 연결을 확인하세요.");
+        else if (!UsbEsclHttpTransport.supports(d))
+            scanStatus("연결된 장치에서 IPP-over-USB 스캔 통신 경로를 찾지 못했습니다. 장치 · 진단을 확인하세요.");
+        else scanStatus(safeUsbPermission(d) ? "USB 장치 감지 · 먼저 USB 스캔 연결 검사를 누르세요."
+                : "스캔을 시작하려면 USB 접근을 허용하세요.");
+    }
+
     private void inspectUsbScanner() {
         if (scanInProgress.get()) return;
         UsbDevice d = selectedDevice();
@@ -1735,17 +1747,18 @@ public final class MainActivity extends Activity {
                 scanWorker = Thread.currentThread();
                 String outcome;
                 boolean completed = false;
-                UsbEsclHttpTransport.Trace trace = usb ? new UsbEsclHttpTransport.Trace() : null;
+                UsbEsclHttpTransport.Trace trace = usb ? new UsbEsclHttpTransport.Trace(checkOnly) : null;
                 long startNanos = System.nanoTime();
                 try {
                     if (scanCancellationRequested) throw new IOException("스캔 취소됨");
                     try (EsclScanClient.Transport transport = openScannerTransport(usb, host, path, vid, pid,
-                            checkOnly ? null : Boolean.valueOf(feeder), trace)) {
+                            Boolean.valueOf(feeder), trace)) {
                         activeScanTransport = transport;
                         if (scanCancellationRequested) throw new IOException("스캔 취소됨");
                         if (checkOnly) {
                             EsclProtocol.Capabilities caps = ((UsbEsclHttpTransport) transport).preflight();
                             outcome = "USB 스캔 기능 응답 확인\n"
+                                    + (trace.descriptorHint().isEmpty() ? "" : trace.descriptorHint() + "\n")
                                     + (caps.feeder ? "자동 급지 · " + caps.source(true).dpi + " dpi · "
                                             + caps.source(true).format : "호환되는 자동 급지 설정 없음")
                                     + (caps.platen ? "\n평판 사용 가능" : "")
@@ -1819,10 +1832,18 @@ public final class MainActivity extends Activity {
             help = "스캔 용량 제한을 넘었습니다. 원본 수를 줄여 주세요.";
         else if (step.contains("PDF 저장")) help = "저장 공간과 저장 위치 접근 권한을 확인하세요.";
         else if (step.contains("인터페이스 확보")) help = "다른 인쇄·스캔 앱을 종료한 뒤 다시 연결하세요.";
+        else if (step.contains("HTTP 503")) help = "복합기가 사용 중입니다. 기존 작업이 끝난 뒤 검사하세요.";
+        else if (step.contains("HTTP 401") || step.contains("HTTP 403"))
+            help = "복합기가 접근을 거절했습니다. 복합기 스캔 권한과 인증 설정을 확인하세요.";
+        else if (step.contains("스캔 기능 조회") && step.contains("HTTP 404"))
+            help = "복합기에서 표준 USB 스캔 경로를 찾지 못했습니다. 진단 기록을 저장해 주세요.";
+        else if (step.contains("스캔 기능 XML 해석"))
+            help = "복합기가 응답했지만 앱에서 해석 가능한 스캔 설정을 찾지 못했습니다.";
         else if (step.contains("스캔 기능 조회")) help = "스캐너 기능 응답을 확인하지 못했습니다. 복합기를 깨운 뒤 다시 검사하세요.";
         else if (step.contains("자동 급지 설정 없음")) help = "자동 급지 고속 모드를 끄고 평판을 검사하세요.";
+        else if (step.contains("평판 설정 없음")) help = "자동 급지 고속 모드를 켜고 연결을 검사하세요.";
         else help = "복합기 화면의 작업 상태와 급지대를 확인하세요.";
-        return step + "\n" + help + (checkOnly ? "" : "\n저장 위치에 빈 파일이 남을 수 있습니다.")
+        return step + (trace.descriptorHint().isEmpty() ? "" : "\n" + trace.descriptorHint()) + "\n" + help + (checkOnly ? "" : "\n저장 위치에 빈 파일이 남을 수 있습니다.")
                 + "\n진단 저장에는 문서 내용과 일련번호가 포함되지 않습니다.";
     }
 

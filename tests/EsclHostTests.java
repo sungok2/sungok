@@ -486,6 +486,46 @@ public final class EsclHostTests {
             fails(()->EsclScanClient.scan(t,true,true,null),"lost job response must fail");
         }
         check(manager.connection.sent.toString("US-ASCII").split("POST ",-1).length==2,"no replay on lost reply");
+        // Inspection also has to honor the requested source, even if a valid
+        // flatbed-only endpoint responds before the preferred ADF interface.
+        class InspectLink extends UsbDeviceConnection {
+            int descriptorReads;
+            @Override public int controlTransfer(int type,int req,int val,int index,byte[] b,int len,int ms) {
+                descriptorReads++;
+                check(type==0x80 && req==6 && val==0x2100 && index==0 && len==256 && ms>0,
+                        "read only standard IPP USB descriptor");
+                byte[] info={10,33,1,1,0,4,3,0,0,0};
+                System.arraycopy(info,0,b,0,info.length);
+                return info.length;
+            }
+        }
+        InspectLink flat = new InspectLink(), feeder = new InspectLink();
+        flat.incoming = capsResponse(XML.replace("AdfSimplexInputCaps","OtherCaps"),false);
+        feeder.incoming = join(utf("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"),
+                join(capsResponse(xml,false),state));
+        UsbManager checking = new UsbManager() {
+            int opens;
+            @Override public UsbDeviceConnection openDevice(UsbDevice ignored) {return opens++==0 ? flat : feeder;}
+        };
+        UsbEsclHttpTransport.Trace inspect = new UsbEsclHttpTransport.Trace(true);
+        try (UsbEsclHttpTransport t = UsbEsclHttpTransport.openScanner(checking,d,true,inspect)) {
+            check(t.preflight().source(true).dpi==200,"preflight finds second ADF interface after busy response");
+            check(inspect.descriptorHint().contains("표시됨") && flat.descriptorReads==1 && feeder.descriptorReads==0,
+                    "scan bit read once during preflight");
+            fails(()->t.exchange("POST","/eSCL/ScanJobs","text/xml",utf("blocked"),1024),
+                    "preflight rejects POST before write");
+            fails(()->t.exchange("GET","/eSCL/ScanJobs/a/NextDocument",null,null,1024),
+                    "preflight cannot consume a document");
+        }
+        check(feeder.sent.toString("US-ASCII").split("GET /eSCL/ScannerCapabilities",-1).length==3,
+                "exactly one retry on framed capability 503");
+        check(!feeder.sent.toString("US-ASCII").contains("ScanJobs"),"read-only preflight wire check");
+        manager.connection = new UsbDeviceConnection();
+        manager.connection.incoming = utf("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        UsbManager badStatus = manager;
+        UsbEsclHttpTransport.Trace rejected = new UsbEsclHttpTransport.Trace(true);
+        fails(()->UsbEsclHttpTransport.openScanner(badStatus,printer(),true,rejected),"reject unframed error");
+        check(rejected.lastStep().contains("HTTP 403"),"diagnostic preserves unframed rejection code");
     }
 
     public static void main(String[] args) throws Exception {
